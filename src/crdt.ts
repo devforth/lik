@@ -7,9 +7,13 @@
  * - merge(otherState): returns merged EndingState
  *
  * Category structure:
- * { id: shortId(), name: string, state: { P: { pk: n }, N: { pk: n } }, vis: 1|0, order: number, nameTs: number, visTs: number, orderTs: number }
+ * { id: shortId(), name: string, state: { P: PNMap, N: PNMap }, vis: 1|0, order: number, nameTs: number, visTs: number, orderTs: number }
+ * P/N map keys:
+ * - "<participantId>:<editor>": taps by one editor (first 8 hex chars of their pubkey); only that editor's device increments it
+ * - "<participantId>": the total, which is all that the UI and app versions before per-editor counters read
+ * The legacy part of a participant is total minus the sum of its editor counts: in a snapshot from an old version it is the whole total.
  * Merge rule:
- * - For P/N maps: pointwise max per participant id
+ * - For P/N maps: editor counts by max, legacy parts by max, then total = legacy part + sum of editor counts
  * - For name/vis/order: last-writer-wins by timestamp (createdAtUTC); ties resolved by lex id
  */
 
@@ -19,7 +23,28 @@ import shortId from '@/lib/utils'
 export type ParticipantId = string
 export type ScoreDelta = -1 | 1
 
-export type PNMap = Record<ParticipantId, number>
+export type PNMap = Record<string, number>
+
+const EDITOR_SEP = ':'
+const isEditorKey = (key: string) => key.includes(EDITOR_SEP)
+const participantOf = (key: string) => key.split(EDITOR_SEP)[0]
+
+function legacyParts(map: PNMap): PNMap {
+  const out: PNMap = {}
+  for (const [key, n] of Object.entries(map)) {
+    const pid = participantOf(key)
+    out[pid] = (out[pid] || 0) + (isEditorKey(key) ? -n : n)
+  }
+  return out
+}
+
+function mergeCounts(into: PNMap, other: PNMap) {
+  const legacy = legacyParts(into)
+  for (const [pid, n] of Object.entries(legacyParts(other))) legacy[pid] = Math.max(legacy[pid] ?? n, n)
+  for (const [key, n] of Object.entries(other)) if (isEditorKey(key) && n > (into[key] || 0)) into[key] = n
+  Object.assign(into, legacy)
+  for (const [key, n] of Object.entries(into)) if (isEditorKey(key)) into[participantOf(key)] += n
+}
 
 export interface CategoryPN {
   id: string
@@ -41,11 +66,11 @@ export interface EndingState {
 }
 
 export class ScoreboardCRDT {
-  private actorId: string
+  private editor: string
   private state: EndingState
 
-  constructor(actorId: string, initial?: Partial<EndingState>) {
-    this.actorId = String(actorId)
+  constructor(actorPubkey: string, initial?: Partial<EndingState>) {
+    this.editor = actorPubkey.slice(0, 8)
     this.state = { categories: {}, events: [], ...(initial || {}) }
   }
 
@@ -72,13 +97,14 @@ export class ScoreboardCRDT {
     return c
   }
 
-  /** Add +1/-1 for participant in category using PN-counter semantics. */
+  /** Add +1/-1 for participant in category: this editor's count and the total both grow by one. */
   addScore(categoryKey: string, participantId: ParticipantId, delta: ScoreDelta): EndingState {
     if (delta !== 1 && delta !== -1) throw new Error('delta must be ±1')
     const c = this.ensureCategory(categoryKey)
     const map = delta === 1 ? c.state.P : c.state.N
-    const cur = Number(map[participantId] || 0)
-    map[participantId] = cur + 1
+    const key = participantId + EDITOR_SEP + this.editor
+    map[key] = (map[key] || 0) + 1
+    map[participantId] = (map[participantId] || 0) + 1
     return this.getState()
   }
 
@@ -86,8 +112,9 @@ export class ScoreboardCRDT {
   removeParticipant(participantId: ParticipantId): EndingState {
     for (const c of Object.values(this.state.categories)) {
       if (!c || !c.state) continue
-      if (participantId in c.state.P) delete c.state.P[participantId]
-      if (participantId in c.state.N) delete c.state.N[participantId]
+      for (const map of [c.state.P, c.state.N]) {
+        for (const key of Object.keys(map)) if (participantOf(key) === participantId) delete map[key]
+      }
     }
     return this.getState()
   }
@@ -147,15 +174,8 @@ export class ScoreboardCRDT {
       const c = this.ensureCategory(key)
       // id: keep existing if present, else take other
       if (!c.id) c.id = oc.id || shortId()
-      // P and N: pointwise max
-      for (const [pk, n] of Object.entries(oc.state?.P || {})) {
-        const a = c.state.P[pk] || 0
-        if (n > a) c.state.P[pk] = n
-      }
-      for (const [pk, n] of Object.entries(oc.state?.N || {})) {
-        const a = c.state.N[pk] || 0
-        if (n > a) c.state.N[pk] = n
-      }
+      mergeCounts(c.state.P, oc.state?.P || {})
+      mergeCounts(c.state.N, oc.state?.N || {})
       // vis LWW
       const oVisTs = Number(oc.visTs || 0)
       if (oVisTs > c.visTs || (oVisTs === c.visTs && (oc.id || key) < (c.id || key))) {

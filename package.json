@@ -28,6 +28,7 @@
     "preview": "vite preview",
     "build-only": "vite build",
     "type-check": "vue-tsc --build",
+    "test": "node --import ./src/__tests__/alias.mjs --test src/__tests__/*.test.ts",
     "gen-icon": "capacitor-assets generate"
   },
   "dependencies": {
