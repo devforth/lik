@@ -1,5 +1,6 @@
 // Two phones: owner A invites B, B joins, both edit; then the original bug: B closed, A scores, B opens later.
 import { chromium } from 'playwright'
+import { fakeRelay } from './fake-relay.mjs'
 
 const BASE = process.env.BASE || 'http://localhost:5391'
 const OUT = process.env.OUT || `${import.meta.dirname}/out`
@@ -12,6 +13,7 @@ const check = (ok, what) => { log(ok ? 'PASS' : 'FAIL', what); if (!ok) fails.pu
 const browser = await chromium.launch()
 async function phone(name) {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 })
+  if (process.env.FAKE_RELAY) await fakeRelay(ctx)
   const page = await ctx.newPage()
   page.on('pageerror', (e) => log(name, 'PAGEERROR', e.message))
   page.on('console', (m) => { const t = m.text(); if (/sb-join-req|publishProfileToRelays|\[user\]/.test(t)) log(name, 'console:', t.slice(0, 160)) })

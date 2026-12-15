@@ -347,10 +347,17 @@ export function deleteCategory(boardId: string, categoryKey: string): EndingStat
   return after
 }
 
+/** Tap the star twin `${categoryKey}::prio` up or down until the participant's star score equals target. */
+function setStarScore(crdt: ScoreboardCRDT, prioKey: string, participantId: string, target: number) {
+  const cat = crdt.getState().categories[prioKey]
+  let s = Number(cat?.state.P[participantId] || 0) - Number(cat?.state.N[participantId] || 0)
+  for (; s < target; s++) crdt.addScore(prioKey, participantId, 1)
+  for (; s > target; s--) crdt.addScore(prioKey, participantId, -1)
+}
+
 /**
- * Set priority for a participant within a category using the category's shadow key `${categoryKey}::prio`.
- * Implements single-selection priority by adding +1 for the chosen participant and -1 for all others.
- * Uses PN-counter mechanics without modifying the CRDT structure.
+ * Star one participant in a category: star score 1 for them and 0 for everyone else,
+ * through the same per-editor counters as scores.
  */
 export function setPriority(boardId: string, categoryKey: string, participantId: string): EndingState | null {
   const store = useScoreboardsStore()
@@ -362,62 +369,15 @@ export function setPriority(boardId: string, categoryKey: string, participantId:
   const board = store.items.find((s) => s.id === boardId)
   if (!board) return null
   const prioKey = `${categoryKey}::prio`
-
-  // Build a delta with priority increments/decrements
-  const delta = new ScoreboardCRDT(me)
-  const parts = Array.isArray(board.participants) ? board.participants : []
-  const cur = (board.snapshot as any)?.categories?.[prioKey]
-  const getScore = (pid: string) => {
-    const P = Number((cur?.state?.P || {})[pid] || 0)
-    const N = Number((cur?.state?.N || {})[pid] || 0)
-    return P - N
-  }
-
-  for (const p of parts) {
-    const pid = p?.id
-    if (!pid) continue
-    try {
-      const Pcur = Number((cur?.state?.P || {})[pid] || 0)
-      const Ncur = Number((cur?.state?.N || {})[pid] || 0)
-      const s = Pcur - Ncur
-      if (pid === participantId) {
-        // Target exactly +1 using only increases. If s < 1 => raise P; if s > 1 => raise N
-        if (s < 1) {
-          const incP = 1 - s // amount to add to P
-          const targetP = Pcur + incP
-          for (let i = 0; i < targetP; i++) delta.addScore(prioKey, pid, 1)
-        } else if (s > 1) {
-          const incN = s - 1 // amount to add to N
-          const targetN = Ncur + incN
-          for (let i = 0; i < targetN; i++) delta.addScore(prioKey, pid, -1)
-        }
-      } else {
-        // Target 0 for others: raise the smaller side to match the larger side
-        if (s > 0) {
-          const incN = s
-          const targetN = Ncur + incN
-          for (let i = 0; i < targetN; i++) delta.addScore(prioKey, pid, -1)
-        } else if (s < 0) {
-          const incP = -s
-          const targetP = Pcur + incP
-          for (let i = 0; i < targetP; i++) delta.addScore(prioKey, pid, 1)
-        }
-      }
-    } catch { /* ignore per-participant errors */ }
-  }
-
-  const base = new ScoreboardCRDT(me, board.snapshot || undefined)
-  let merged = base.merge(delta.getState())
-  // Append log inline (prio)
-  merged = appendActionLog(merged, me, 'prio', String(categoryKey), String(participantId))
+  const crdt = new ScoreboardCRDT(me, board.snapshot || undefined)
+  for (const p of board.participants || []) setStarScore(crdt, prioKey, p.id, p.id === participantId ? 1 : 0)
+  const merged = appendActionLog(crdt.getState(), me, 'prio', String(categoryKey), String(participantId))
   void store.updateSnapshot(boardId, merged)
   void publishSnapshot(boardId, merged)
   return merged
 }
 
-/**
- * Clear priority for a participant within a category: normalize their `${categoryKey}::prio` counter to 0.
- */
+/** Clear the star of a participant within a category: star score back to 0. */
 export function clearPriority(boardId: string, categoryKey: string, participantId: string): EndingState | null {
   const store = useScoreboardsStore()
   const me = useUserStore().getPubKey()
@@ -427,26 +387,9 @@ export function clearPriority(boardId: string, categoryKey: string, participantI
   }
   const board = store.items.find((s) => s.id === boardId)
   if (!board) return null
-  const prioKey = `${categoryKey}::prio`
-
-  const cur = (board.snapshot as any)?.categories?.[prioKey]
-  const P = Number((cur?.state?.P || {})[participantId] || 0)
-  const N = Number((cur?.state?.N || {})[participantId] || 0)
-  const s = P - N
-
-  const delta = new ScoreboardCRDT(me)
-  if (s > 0) {
-    const targetN = N + s
-    for (let i = 0; i < targetN; i++) delta.addScore(prioKey, participantId, -1)
-  } else if (s < 0) {
-    const targetP = P + (-s)
-    for (let i = 0; i < targetP; i++) delta.addScore(prioKey, participantId, 1)
-  }
-
-  const base = new ScoreboardCRDT(me, board.snapshot || undefined)
-  let merged = base.merge(delta.getState())
-  // Append log inline (unprio)
-  merged = appendActionLog(merged, me, 'unprio', String(categoryKey), String(participantId))
+  const crdt = new ScoreboardCRDT(me, board.snapshot || undefined)
+  setStarScore(crdt, `${categoryKey}::prio`, participantId, 0)
+  const merged = appendActionLog(crdt.getState(), me, 'unprio', String(categoryKey), String(participantId))
   void store.updateSnapshot(boardId, merged)
   void publishSnapshot(boardId, merged)
   return merged
