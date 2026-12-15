@@ -97,9 +97,10 @@ import { onMounted, ref, computed, watch } from 'vue'
 import { nip19, getPublicKey } from 'nostr-tools'
 import { bytesToHex, hexToBytes } from 'nostr-tools/utils'
 import { dbClearAll, dbPut } from '@/lib/idb'
-import { useScoreboardsStore } from '@/stores/scoreboards'
+import { useScoreboardsStore, JOINED_TAG, joinedBoardsSecret } from '@/stores/scoreboards'
 import { fetchLatestProfile, fetchLatestPREByDTag, RELAYS } from '@/nostr'
 import { toast } from 'vue-sonner'
+import { ScoreboardCRDT } from '@/crdt'
 import { useBackupReminderStore } from '@/stores/backupReminder'
 
 const userStore = useUserStore()
@@ -175,30 +176,13 @@ async function onImport() {
     } catch {}
     sbStore.items.splice(0, sbStore.items.length)
 
-    // seed user profile minimally (will be enriched from kind 0)
-    const now = Date.now()
-    const minimal = {
-      id: pkHex,
-      nickname: 'user',
-      pubkeyHex: pkHex,
-      privkeyHex: skHex,
-      createdAt: now,
-      avatarSeed: 'user',
-    }
-    // Save via store API by setting state directly then calling updateNickname later
-  ;(userStore as any).profile.value = minimal as any
-    await dbPut('user', minimal)
-    // Fetch latest kind:0 profile
-    try {
-      const prof = await fetchLatestProfile(pkHex, 4000)
-      const data: any = prof?.data || {}
-      const name = String(data?.name || data?.display_name || data?.username || '') || 'user'
-      const remoteSeed = String(data?.avatarSeed || name || 'user') || name
-      // update store fields
-      await userStore.updateNickname(name)
-      userStore.profile!.avatarSeed = remoteSeed
-      await dbPut('user', userStore.profile)
-    } catch {}
+    // Fetch latest kind:0 profile and switch the store to the restored key now
+    const prof = await fetchLatestProfile(pkHex, 4000).catch(() => null)
+    const data: any = prof?.data || {}
+    const name = String(data?.name || data?.display_name || data?.username || '') || 'user'
+    const restored = { id: pkHex, nickname: name, pubkeyHex: pkHex, privkeyHex: skHex, createdAt: Date.now(), avatarSeed: String(data?.avatarSeed || name) }
+    userStore.profile = restored
+    await dbPut('user', restored)
 
     // Recover boards: search known relays for PREs
     const recovered = new Set<string>()
@@ -215,6 +199,7 @@ async function onImport() {
     const pool = new SimplePool()
 
     const brdIds: string[] = []
+    let joinedEvt: any = null
     await Promise.all(RELAYS.map((relay) => new Promise<void>((resolve) => {
       let resolved = false
       const sub = pool.subscribeMany([relay], { kinds: [30078], authors: [pkHex] }, {
@@ -222,7 +207,9 @@ async function onImport() {
           try {
             const tags: any[] = Array.isArray(evt?.tags) ? evt.tags : []
             const d = tags.find((t) => Array.isArray(t) && t[0] === 'd')?.[1]
-            if (typeof d === 'string') {
+            if (d === JOINED_TAG) {
+              if (!joinedEvt || evt.created_at > joinedEvt.created_at) joinedEvt = evt
+            } else if (typeof d === 'string') {
               if (d.startsWith('lik::brd::')) {
                 const id = d.slice('lik::brd::'.length)
                 if (id && !brdIds.includes(id)) brdIds.push(id)
@@ -240,19 +227,25 @@ async function onImport() {
       setTimeout(() => { if (resolved) return; try { sub.close() } catch {}; resolved = true; resolve() }, 2500)
     })))
 
-    // For each candidate board id, fetch brd and crdt PREs; decrypt using owner-derived secret and add only if both available
-    for (const id of brdIds) {
+    const { sha512Hex, aesDecryptFromBase64 } = await import('@/lib/utils')
+    // Owned boards: secret derived from the key. Joined boards: secret from the encrypted joined list
+    const candidates: [string, string][] = await Promise.all(brdIds.map(async (id) => [id, await sha512Hex(`${skHex}::${id}`)] as [string, string]))
+    if (joinedEvt) candidates.push(...JSON.parse(await aesDecryptFromBase64(await joinedBoardsSecret(skHex), joinedEvt.content)))
+
+    // For each candidate board, fetch brd and crdt PREs; decrypt with its secret and add only if both available
+    for (const [id, secret] of candidates) {
       try {
-        const { event: brdEvt } = await fetchLatestPREByDTag(`lik::brd::${id}`, null)
-        const { event: crdtEvt } = await fetchLatestPREByDTag(`lik::crdt::${id}`, null)
+        // My own snapshot too: it holds my editor counts, which only this key increments
+        const [{ event: brdEvt }, { event: crdtEvt }, { event: ownEvt }] = await Promise.all([
+          fetchLatestPREByDTag(`lik::brd::${id}`, null),
+          fetchLatestPREByDTag(`lik::crdt::${id}`, null),
+          fetchLatestPREByDTag(`lik::crdt::${id}`, [pkHex]),
+        ])
         if (!brdEvt || !crdtEvt) continue
-        // Derive board secret as sha512Hex(`${priv}::${id}`)
-        const { sha512Hex, aesDecryptFromBase64 } = await import('@/lib/utils')
-        const secret = await sha512Hex(`${skHex}::${id}`)
         const metaStr = await aesDecryptFromBase64(secret, String(brdEvt.content || ''))
         const crdtStr = await aesDecryptFromBase64(secret, String(crdtEvt.content || ''))
         const meta = JSON.parse(metaStr)
-        const snapshot = JSON.parse(crdtStr)
+        const snapshot = new ScoreboardCRDT(pkHex, JSON.parse(crdtStr)).merge(ownEvt ? JSON.parse(await aesDecryptFromBase64(secret, ownEvt.content)) : { categories: {} })
         if (!meta?.id || meta.id !== id) continue
         // Add to local store
         const exists = sbStore.items.find((s) => s.id === id)
@@ -278,7 +271,7 @@ async function onImport() {
     // Trigger CRDT subscriptions for recovered boards
     for (const id of recovered) {
       sbStore.subscribeBoardCRDT(id)
-      try { sbStore.subscribeBoardMeta(id) } catch {}
+      try { sbStore.subscribeBoardMeta(id, sbStore.items.find((s) => s.id === id)?.authorPubKey) } catch {}
     }
 
     toast.success('Key imported', { description: `${recovered.size} boards recovered` })

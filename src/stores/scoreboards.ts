@@ -1,7 +1,7 @@
 import { ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { nowUtc } from '@/time-sync'
-import { nostrSubscribeTag, send as nostrSend, fetchLatestProfile, publishPREToRelays, fetchLatestPREByDTag, subscribeLive, RELAYS } from '@/nostr'
+import { nostrSubscribeTag, send as nostrSend, fetchLatestProfile, publishPREToRelays, fetchLatestPREByDTag, subscribeLive, sendPRE, RELAYS } from '@/nostr'
 import { useUserStore } from '@/stores/user'
 import { toast } from 'vue-sonner'
 import { useProfilesStore } from '@/stores/profiles'
@@ -9,7 +9,7 @@ import { dbGetAll, dbBulkPut, dbDelete, dbPut } from '@/lib/idb'
 import { subscribeToBoardCRDT, appendLogEvent as appendLogEventCRDT, republishCRDT as republishCRDTCore } from '@/nostrToCRDT'
 import { useSyncStore } from '@/stores/sync'
 import type { LogEntry as CRDTLogEntry } from '@/crdt'
-import shortId from '@/lib/utils'
+import shortId, { sha512Hex, aesEncryptToBase64 } from '@/lib/utils'
 
 export interface Scoreboard {
   id: string
@@ -24,6 +24,12 @@ export interface Scoreboard {
   participants?: { id: string; name: string }[]
   // Secret (AES) for encrypting board data and join requests; never published
   secret: string
+}
+
+// The boards I joined, as [boardId, secret][]: one kind 30078 event, encrypted with a key derived from my private key
+export const JOINED_TAG = 'lik::joined'
+export function joinedBoardsSecret(privkeyHex: string): Promise<string> {
+  return sha512Hex(`${privkeyHex}::${JOINED_TAG}`)
 }
 
 export const useScoreboardsStore = defineStore('scoreboards', () => {
@@ -178,7 +184,7 @@ export const useScoreboardsStore = defineStore('scoreboards', () => {
     if (idx === -1) return false
 
     // remove from in-memory list first for immediate UI feedback
-    items.value.splice(idx, 1)
+    const [removed] = items.value.splice(idx, 1)
 
     // delete persisted record as well
     try {
@@ -187,10 +193,18 @@ export const useScoreboardsStore = defineStore('scoreboards', () => {
       console.warn('[scoreboards] delete failed', e)
     }
     useSyncStore().forget(id)
+    if (removed.authorPubKey !== useUserStore().getPubKey()) void publishJoinedBoards()
 
     // participants are embedded; nothing else to cleanup
 
     return true
+  }
+
+  async function publishJoinedBoards() {
+    const p = await useUserStore().ensureUser()
+    const joined = items.value.filter((s) => s.authorPubKey !== p.pubkeyHex).map((s) => [s.id, s.secret])
+    const enc = await aesEncryptToBase64(await joinedBoardsSecret(p.privkeyHex), JSON.stringify(joined))
+    await sendPRE(p.pubkeyHex, p.privkeyHex, JOINED_TAG, enc)
   }
 
   /**
@@ -287,6 +301,10 @@ export const useScoreboardsStore = defineStore('scoreboards', () => {
               subscribeJoinTagFor(sb.id)
             }
           }
+          // Boards joined before the joined list existed get backed up too
+          void useUserStore().ensureUser().then((p) => {
+            if (rows.some((sb) => sb.authorPubKey !== p.pubkeyHex)) return publishJoinedBoards()
+          })
         }
         // load rejected blacklist
         try {
@@ -721,6 +739,7 @@ export const useScoreboardsStore = defineStore('scoreboards', () => {
 
         // persist any changes
         await saveAll(items.value)
+        void publishJoinedBoards()
         // subscribe to board CRDT updates immediately
         subscribeBoardCRDT(id)
       } catch (e) {
