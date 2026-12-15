@@ -32,7 +32,7 @@ Open source under the MIT license, made by [DevForth](https://devforth.io).
 | --- | --- |
 | A Nostr app that is not a social client | Application data in addressable events (kind 30078, [NIP-78](https://github.com/nostr-protocol/nips/blob/master/78.md)) and profiles in kind 0, with the `SimplePool` of [nostr-tools](https://github.com/nbd-wtf/nostr-tools). |
 | A local-first, offline-first app | All state lives in IndexedDB. A change is saved on the device first and published when relays are reachable. The app shows delivery per relay. |
-| A CRDT example without a library | `src/crdt.ts`, about 200 lines: counters merged by maximum, last-writer-wins fields, a capped activity log. |
+| A CRDT example without a library | `src/crdt.ts`, about 200 lines: per-editor counters merged by maximum, last-writer-wins fields, a capped activity log. |
 | End-to-end encrypted collaboration | One AES-256-GCM key per board, through Web Crypto. Relays store ciphertext. An invite opens one board and nothing else. |
 | Accounts without email or password | A Nostr key pair made on the device is the account. Back it up as an `nsec`, restore it on another device. |
 | A Capacitor + Vue 3 app on Google Play | One Vue 3, TypeScript and Vite codebase, packaged for Android with [Capacitor](https://capacitorjs.com/) 8, with a Docker build of the release bundle. |
@@ -99,7 +99,12 @@ Every device holds the full state of its boards and can work alone. Relays are t
 
 On first launch the app generates a Nostr key pair with nostr-tools, a random nickname and an avatar drawn on the device from a seed. The key is the account. The profile is published as a kind 0 event.
 
-**My Profile → Backup private key** shows the key as an `nsec1…` string ([NIP-19](https://github.com/nostr-protocol/nips/blob/master/19.md)). **Restore from private key** on another device erases local data, asks the relays for the kind 30078 events signed by that key, reads the board ids from their `d` tags, derives each board key again and decrypts the boards. This brings back your boards.
+**My Profile → Backup private key** shows the key as an `nsec1…` string ([NIP-19](https://github.com/nostr-protocol/nips/blob/master/19.md)). **Restore from private key** on another device erases local data, switches the app to that key and its kind 0 profile at once, and asks the relays for the kind 30078 events signed by that key:
+
+- **Boards you own.** The board ids come from the `d` tags, and each board key is derived again from the private key.
+- **Boards you joined.** Their keys come from share codes, so they cannot be derived. The app keeps a list of them, `[boardId, secret]` pairs, in one kind 30078 event with `d` = `lik::joined`, encrypted with AES-GCM under `SHA-512(privateKeyHex + "::lik::joined")`. It republishes the list when you join or delete a joined board, and at start when you have joined boards. Restore decrypts the list and opens those boards.
+
+For each board, restore takes the latest snapshot on the relays and merges in your own latest snapshot, so the counts your key made are not lost.
 
 > Use a key that LIK generated. If you paste the `nsec` of a Nostr identity you use elsewhere, LIK publishes its own kind 0 profile for that key and replaces your profile metadata on the relays it uses.
 
@@ -125,6 +130,7 @@ LIK does not use NIP-04 or NIP-44 here. A board is a group, so its members share
 | Profile | 0 | none | each user | Plain JSON: `name`, `picture` (the generated avatar), `about`, `avatarSeed` |
 | Board metadata | 30078 | `d` = `lik::brd::<boardId>` | the owner | Encrypted JSON: `id`, `name`, `owner`, `editors`, `participants` |
 | Board state | 30078 | `d` = `lik::crdt::<boardId>` | the owner and each editor | Encrypted CRDT snapshot: categories, counters, activity log |
+| Joined boards | 30078 | `d` = `lik::joined` | each user | `[boardId, secret]` pairs, encrypted with a key derived from the user's private key |
 | Join request | 1 | `t` = `lik::sb-join-req::<boardId>` | the person joining | Encrypted JSON: `{ "t": "join-request", "id": "<boardId>" }` |
 
 Kind 30078 is the addressable "application data" kind from NIP-78. A relay keeps one such event per author and `d` tag, so each editor's new snapshot replaces the previous one and storage does not grow with the number of taps.
@@ -135,9 +141,11 @@ A change is applied to the local state, saved to IndexedDB, encrypted and publis
 
 The merge is in `src/crdt.ts`:
 
-- **Scores.** For each category, participant and editor there are two counts that only grow: ups and downs. Each editor's device changes only its own counts, and the score is the sum of ups minus downs over all editors. Merging takes the larger value of each count, so taps made at the same moment on different phones all count, and devices reach the same scores whatever order the snapshots arrive in.
+- **Scores.** For each category, participant and editor there are two counts that only grow: ups (`P`) and downs (`N`). An editor's counts are stored under `<participantId>:<editor>`, where `<editor>` is the first 8 hex characters of the editor's public key, and only that editor's device increments them. Merging takes the larger value of each editor's count, so taps made at the same moment on different phones all count.
+- **Totals and boards from older versions.** Next to the editor counts, `P[participantId]` and `N[participantId]` hold the totals, the only numbers the UI reads. A total is a legacy part plus the sum of the editor counts. The legacy part is what a board counted before per-editor counters: in a snapshot from an older version it is the whole total, so every existing board shows the same scores after the update. Merging takes the larger legacy part, never the sum, and then sets total = legacy part + editor counts. Devices reach the same scores whatever order the snapshots arrive in.
+- **Mixed versions.** Older versions read and write only the totals, merge every key by the larger value and keep the editor counts they receive, so they show the newest total they have seen. A tap on an older version raises the total, and newer versions count it as legacy part. While one board has both versions, an older version can show a lower score for a few seconds after taps made at the same moment on two newer phones, until one of them publishes the merged state; a tap made on the older version in that moment can be lost.
 - **Category name, visibility and order.** Last writer wins, by timestamp. Deleting a category hides it.
-- **Stars.** A hidden twin of the category (`<categoryKey>::prio`) with the same counters.
+- **Stars.** A hidden twin of the category (`<categoryKey>::prio`) with the same counters. Starring taps the twin's counters until the starred participant has 1 and everyone else 0.
 - **Activity log.** Union by entry id, with the newest 100 entries kept. Fast taps are logged as one `+N` entry.
 - **Clock.** Last-writer-wins needs comparable clocks, so the app measures its offset from worldtimeapi.org and falls back to the device clock when that request fails.
 
@@ -182,6 +190,8 @@ Apart from the relay connections, the app makes one other request: every five mi
 - A share code is permanent. It holds the board key, the key does not rotate, and the code does not name the owner. Anyone you give it to can read the board from then on and has to be trusted. Approved editors cannot be removed.
 - Deleting a board removes it from your device. The encrypted events stay on the relays.
 - The private key is stored in IndexedDB on the device with no extra encryption.
+- Use one key on one device at a time. Two devices with the same key increment the same editor counts, so taps made on both before they sync count once. The joined boards list is also whole per device: the device that publishes last replaces it.
+- Restore brings back a board only when the relays still have both its metadata and a snapshot.
 - The relay list is compiled in. There is no relay setting in the app.
 - The web build has no service worker, so it is not an installable PWA yet.
 - There is no iOS project in the repo. Capacitor can build the same code for iOS.
@@ -191,6 +201,7 @@ Apart from the relay connections, the app makes one other request: every five mi
 | Path | What is there |
 | --- | --- |
 | `src/crdt.ts` | The board CRDT and its merge |
+| `src/__tests__/` | Unit tests of the merge (`pnpm test`), with the previous release's `crdt.ts` for compatibility checks |
 | `src/nostr.ts` | Relay list and pool, live subscriptions with reconnect, debounced publish, kind 30078 helpers |
 | `src/nostrToCRDT.ts` | The glue: board actions, CRDT, encrypted snapshot, relays, and back |
 | `src/stores/` | Pinia stores: `user` (key and profile), `scoreboards` (boards, invites, approval), `sync` (delivery status), `profiles`, `backupReminder`, `logNotify` |
@@ -255,7 +266,7 @@ Notes for a release:
 
 ### Scripts for checking sync
 
-There is no unit test suite. `e2e_test/` has Playwright scripts that run the real flows against a served build (two devices, offline taps, unreachable relays, slow network) and scripts that probe relays. See [`e2e_test/README.md`](e2e_test/README.md).
+`pnpm test` runs the unit tests of the CRDT merge in `src/__tests__/`, including how the previous release merges new snapshots. `e2e_test/` has Playwright scripts that run the real flows against a served build (two devices, offline taps, unreachable relays, slow network) and scripts that probe relays. See [`e2e_test/README.md`](e2e_test/README.md).
 
 ## Contributing
 
